@@ -183,6 +183,10 @@ public final class CLISupportManager {
     }
 
     func installWrapper(_ wrapperContents: String) throws {
+        if existingWrapperMatches(wrapperContents) {
+            return
+        }
+
         do {
             try writeWrapperDirectly(wrapperContents)
         } catch {
@@ -198,6 +202,19 @@ public final class CLISupportManager {
         try fileManager.createDirectory(at: parentDirectoryURL, withIntermediateDirectories: true)
         try wrapperContents.write(to: wrapperInstallURL, atomically: true, encoding: .utf8)
         try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapperInstallURL.path)
+    }
+
+    private func existingWrapperMatches(_ wrapperContents: String) -> Bool {
+        guard
+            let existingContents = try? String(contentsOf: wrapperInstallURL, encoding: .utf8),
+            existingContents == wrapperContents,
+            let attributes = try? fileManager.attributesOfItem(atPath: wrapperInstallURL.path),
+            let permissions = attributes[.posixPermissions] as? NSNumber
+        else {
+            return false
+        }
+
+        return permissions.intValue & 0o111 != 0
     }
 
     private func shouldRetryWithAuthorization(for error: Error) -> Bool {

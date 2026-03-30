@@ -115,6 +115,51 @@ import UniformTypeIdentifiers
     #expect(!FileManager.default.fileExists(atPath: wrapperURL.path))
 }
 
+@Test func cliSupportManagerSkipsReinstallWhenWrapperIsAlreadyCurrent() throws {
+    let tempDirectory = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+    let wrapperURL = tempDirectory.appendingPathComponent("gif2mp4")
+    let stateFileURL = tempDirectory.appendingPathComponent("cli-state.env")
+    let suiteName = "Gif2mp4Tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let stateStore = CLIInstallationStateStore(
+        defaults: defaults,
+        stateFileURL: stateFileURL
+    )
+    let manager = CLISupportManager(
+        stateStore: stateStore,
+        wrapperInstallURL: wrapperURL,
+        stateFileURL: stateFileURL,
+        authorizationInstaller: { _, _ in
+            Issue.record("Authorization installer should not run when the wrapper is already current.")
+        }
+    )
+
+    let bundleURL = tempDirectory.appendingPathComponent("Gif2mp4.app", isDirectory: true)
+    let wrapperContents = CLIWrapperScriptBuilder().makeScript(
+        stateFileURL: stateFileURL,
+        wrapperURL: wrapperURL
+    )
+    try stateStore.save(CLIInstallationState(appBundlePath: bundleURL.path))
+    try wrapperContents.write(to: wrapperURL, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapperURL.path)
+
+    let firstAttributes = try FileManager.default.attributesOfItem(atPath: wrapperURL.path)
+    let firstModificationDate = try #require(firstAttributes[.modificationDate] as? Date)
+
+    Thread.sleep(forTimeInterval: 1.1)
+
+    let result = manager.refreshForCurrentApp(bundleURL: bundleURL)
+    #expect(result == .installed)
+
+    let secondAttributes = try FileManager.default.attributesOfItem(atPath: wrapperURL.path)
+    let secondModificationDate = try #require(secondAttributes[.modificationDate] as? Date)
+    #expect(secondModificationDate == firstModificationDate)
+}
+
 @Test func metadataPreserverCopiesDatesAndExtendedAttributes() throws {
     let tempDirectory = try makeTempDirectory()
     defer { try? FileManager.default.removeItem(at: tempDirectory) }
