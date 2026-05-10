@@ -100,9 +100,10 @@ struct ContentView: View {
     }
 
     private var statusCard: some View {
-        HStack(spacing: 18) {
-            statusPill(title: "Queued", value: viewModel.queuedCount, style: .neutral)
+        HStack(spacing: 8) {
             statusPill(title: "Converted", value: viewModel.succeededCount, style: convertedPillStyle)
+            statusPill(title: "Queued", value: viewModel.queuedCount, style: .neutral)
+            statusPill(title: "Skipped", value: viewModel.skippedCount, style: .neutral)
             statusPill(title: "Failed", value: viewModel.failedCount, style: failedPillStyle)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -148,7 +149,7 @@ struct ContentView: View {
     }
 
     private func statusPill(title: String, value: Int, style: PillStyle) -> some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 8) {
             Text(title)
                 .font(metricFont)
                 .foregroundStyle(style.foreground)
@@ -157,8 +158,8 @@ struct ContentView: View {
                 .monospacedDigit()
                 .foregroundStyle(style.foreground)
         }
-        .padding(.horizontal, 22)
-        .frame(height: 56)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
         .background(style.background, in: Capsule(style: .continuous))
     }
 

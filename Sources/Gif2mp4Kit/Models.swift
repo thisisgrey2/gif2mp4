@@ -73,6 +73,7 @@ public struct ConversionJob: Identifiable, Equatable, Sendable {
         case queued
         case converting
         case succeeded
+        case skipped
         case failed
 
         public var label: String {
@@ -87,6 +88,8 @@ public struct ConversionJob: Identifiable, Equatable, Sendable {
                 return .orange
             case .succeeded:
                 return .green
+            case .skipped:
+                return .secondary
             case .failed:
                 return .red
             }
@@ -126,6 +129,7 @@ public struct ConversionJob: Identifiable, Equatable, Sendable {
 public enum GIFConversionError: LocalizedError, Sendable, Equatable {
     case invalidGIF
     case noFrames
+    case notAnimated
     case hevcUnavailable
     case iCloudDownloadTimedOut
     case iCloudDownloadFailed(String)
@@ -140,6 +144,8 @@ public enum GIFConversionError: LocalizedError, Sendable, Equatable {
             return "The file could not be read as a GIF."
         case .noFrames:
             return "The GIF does not contain any frames."
+        case .notAnimated:
+            return "Skipped: the GIF is not animated."
         case .hevcUnavailable:
             return "HEVC is not available on this Mac."
         case .iCloudDownloadTimedOut:

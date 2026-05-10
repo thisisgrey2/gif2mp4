@@ -266,6 +266,26 @@ import UniformTypeIdentifiers
     #expect(codec == kCMVideoCodecType_H264)
 }
 
+@Test func singleFrameGIFIsSkippedInsteadOfConverted() async throws {
+    let tempDirectory = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+    let gifURL = tempDirectory.appendingPathComponent("single-frame.gif")
+    try writeSingleFrameGIF(to: gifURL)
+
+    let service = GIFConversionService()
+
+    do {
+        _ = try await service.convertGIF(at: gifURL, codec: .h264)
+        Issue.record("Expected single-frame GIF conversion to be skipped.")
+    } catch let error as GIFConversionError {
+        #expect(error == .notAnimated)
+    }
+
+    let outputURL = tempDirectory.appendingPathComponent("single-frame.mp4")
+    #expect(!FileManager.default.fileExists(atPath: outputURL.path))
+}
+
 @Test func highQualityDoublesBitrateForBothCodecs() {
     let service = GIFConversionService()
     let size = CGSize(width: 320, height: 240)
@@ -359,6 +379,26 @@ import UniformTypeIdentifiers
     #expect(viewModel.failedCount == 0)
     #expect(viewModel.succeededCount == 1)
     #expect(viewModel.jobs.first?.outputURL != nil)
+}
+
+@MainActor
+@Test func singleFrameGIFIsMarkedSkippedInViewModel() async throws {
+    let tempDirectory = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+    let gifURL = tempDirectory.appendingPathComponent("single-frame.gif")
+    try writeSingleFrameGIF(to: gifURL)
+
+    let viewModel = ConversionViewModel()
+    await viewModel.enqueueDroppedURLs([gifURL], settings: ConversionSettings(codec: .h264))
+    try await waitUntilFinished(viewModel)
+
+    #expect(viewModel.succeededCount == 0)
+    #expect(viewModel.failedCount == 0)
+    #expect(viewModel.skippedCount == 1)
+    #expect(viewModel.jobs.first?.status == .skipped)
+    #expect(viewModel.jobs.first?.outputURL == nil)
+    #expect(viewModel.jobs.first?.message == GIFConversionError.notAnimated.localizedDescription)
 }
 
 @MainActor
@@ -511,7 +551,7 @@ private func writeAnimatedGIF(
         CGColor(red: 0, green: 0.35, blue: 1, alpha: 1),
     ]
 ) throws {
-    guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, 2, nil) else {
+    guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, colors.count, nil) else {
         throw GIFConversionError.invalidGIF
     }
 
@@ -537,8 +577,15 @@ private func writeAnimatedGIF(
     }
 }
 
+private func writeSingleFrameGIF(to url: URL) throws {
+    try writeAnimatedGIF(
+        to: url,
+        colors: [CGColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1)]
+    )
+}
+
 private func writeOrientationGIF(to url: URL) throws {
-    guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, 1, nil) else {
+    guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, 2, nil) else {
         throw GIFConversionError.invalidGIF
     }
 
@@ -548,7 +595,9 @@ private func writeOrientationGIF(to url: URL) throws {
         ],
     ]
 
-    CGImageDestinationAddImage(destination, try orientationImage(), frameProperties as CFDictionary)
+    let frameImage = try orientationImage()
+    CGImageDestinationAddImage(destination, frameImage, frameProperties as CFDictionary)
+    CGImageDestinationAddImage(destination, frameImage, frameProperties as CFDictionary)
 
     guard CGImageDestinationFinalize(destination) else {
         throw GIFConversionError.invalidGIF

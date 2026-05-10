@@ -28,6 +28,8 @@ struct Gif2mp4CLI {
                 let result = progress.latestResult
                 if let outputURL = result.outputURL {
                     print("[\(progress.completedCount)/\(progress.totalCount)] Converted \(result.sourceURL.lastPathComponent) -> \(outputURL.lastPathComponent)")
+                } else if result.isSkipped {
+                    print("[\(progress.completedCount)/\(progress.totalCount)] Skipped \(result.sourceURL.lastPathComponent): \(result.message)")
                 } else {
                     print("[\(progress.completedCount)/\(progress.totalCount)] Failed \(result.sourceURL.lastPathComponent): \(result.message)")
                 }
@@ -38,7 +40,7 @@ struct Gif2mp4CLI {
                 exit(EXIT_FAILURE)
             }
 
-            print("Converted \(summary.convertedCount), Failed \(summary.failedCount)")
+            print("Converted \(summary.convertedCount), Skipped \(summary.skippedCount), Failed \(summary.failedCount)")
             if let savedSpaceSummary = summary.savedSpaceSummary?.displayString {
                 print(savedSpaceSummary)
             } else {

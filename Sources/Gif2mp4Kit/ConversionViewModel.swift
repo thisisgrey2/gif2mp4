@@ -66,8 +66,12 @@ public final class ConversionViewModel: ObservableObject {
         jobs.filter { $0.status == .failed }.count
     }
 
+    public var skippedCount: Int {
+        jobs.filter { $0.status == .skipped }.count
+    }
+
     public var processedCount: Int {
-        succeededCount + failedCount
+        succeededCount + skippedCount + failedCount
     }
 
     public var totalCount: Int {
@@ -188,6 +192,8 @@ public final class ConversionViewModel: ObservableObject {
                     outputFileSize: outputFileSize,
                     message: message
                 )
+            } catch let error as GIFConversionError where error == .notAnimated {
+                update(jobID: job.id, status: .skipped, message: error.localizedDescription)
             } catch is CancellationError {
                 removeJob(jobID: job.id)
                 jobs.removeAll { $0.status == .queued }

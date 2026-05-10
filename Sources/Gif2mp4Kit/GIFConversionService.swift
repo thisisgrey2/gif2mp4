@@ -93,6 +93,9 @@ public struct GIFConversionService: Sendable {
         guard frameCount > 0 else {
             throw GIFConversionError.noFrames
         }
+        guard frameCount > 1 else {
+            throw GIFConversionError.notAnimated
+        }
 
         let originalSize = try gifCanvasSize(from: imageSource)
         let outputSize = CGSize(width: evenDimension(for: originalSize.width), height: evenDimension(for: originalSize.height))

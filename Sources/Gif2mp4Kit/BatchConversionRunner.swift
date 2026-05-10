@@ -1,6 +1,12 @@
 import Foundation
 
 public struct BatchConversionItemResult: Sendable {
+    public enum Outcome: Sendable {
+        case converted
+        case skipped
+        case failed
+    }
+
     public let sourceURL: URL
     public let outputURL: URL?
     public let settings: ConversionSettings
@@ -8,6 +14,7 @@ public struct BatchConversionItemResult: Sendable {
     public let outputFileSize: Int64?
     public let message: String
     public let errorDescription: String?
+    public let outcome: Outcome
 
     public init(
         sourceURL: URL,
@@ -16,7 +23,8 @@ public struct BatchConversionItemResult: Sendable {
         sourceFileSize: Int64?,
         outputFileSize: Int64?,
         message: String,
-        errorDescription: String?
+        errorDescription: String?,
+        outcome: Outcome
     ) {
         self.sourceURL = sourceURL
         self.outputURL = outputURL
@@ -25,10 +33,15 @@ public struct BatchConversionItemResult: Sendable {
         self.outputFileSize = outputFileSize
         self.message = message
         self.errorDescription = errorDescription
+        self.outcome = outcome
     }
 
     public var isSuccess: Bool {
-        outputURL != nil && errorDescription == nil
+        outcome == .converted
+    }
+
+    public var isSkipped: Bool {
+        outcome == .skipped
     }
 }
 
@@ -46,7 +59,11 @@ public struct BatchConversionSummaryResult: Sendable {
     }
 
     public var failedCount: Int {
-        results.count - convertedCount
+        results.filter { $0.outcome == .failed }.count
+    }
+
+    public var skippedCount: Int {
+        results.filter(\.isSkipped).count
     }
 
     public var savedSpaceSummary: SavedSpaceSummary? {
@@ -119,7 +136,19 @@ public struct BatchConversionRunner: Sendable {
                     sourceFileSize: sourceFileSize,
                     outputFileSize: outputFileSize,
                     message: message,
-                    errorDescription: nil
+                    errorDescription: nil,
+                    outcome: .converted
+                )
+            } catch let error as GIFConversionError where error == .notAnimated {
+                result = BatchConversionItemResult(
+                    sourceURL: sourceURL,
+                    outputURL: nil,
+                    settings: settings,
+                    sourceFileSize: FileSizeUtilities.fileSize(at: sourceURL),
+                    outputFileSize: nil,
+                    message: error.localizedDescription,
+                    errorDescription: nil,
+                    outcome: .skipped
                 )
             } catch {
                 result = BatchConversionItemResult(
@@ -129,7 +158,8 @@ public struct BatchConversionRunner: Sendable {
                     sourceFileSize: FileSizeUtilities.fileSize(at: sourceURL),
                     outputFileSize: nil,
                     message: error.localizedDescription,
-                    errorDescription: error.localizedDescription
+                    errorDescription: error.localizedDescription,
+                    outcome: .failed
                 )
             }
 
