@@ -8,7 +8,6 @@ struct Gif2mp4App: App {
         WindowGroup("Gif2mp4", id: "conversion") {
             ContentView(launchCoordinator: launchCoordinator)
                 .fontDesign(.monospaced)
-                .frame(width: 512, height: 540)
         }
         .defaultSize(width: 512, height: 540)
         .windowResizability(.contentSize)

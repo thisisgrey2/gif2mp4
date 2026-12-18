@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @StateObject private var viewModel = ConversionViewModel()
+    @State private var isLogExpanded = false
     @ObservedObject var launchCoordinator: AppLaunchCoordinator
 
     private let metricFont = Font.body.weight(.semibold)
@@ -27,9 +28,10 @@ struct ContentView: View {
             progressSection
             dropDestination
             resultsSection
+            activityLog
         }
         .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(width: 512, height: isLogExpanded ? 748 : 540, alignment: .topLeading)
         .dismissalConfirmationDialog("Stop conversion and close this window?", shouldPresent: viewModel.isProcessing) {
             Button("Stop and Close", role: .destructive) { viewModel.cancelActiveBatch() }
             Button("Keep Converting", role: .cancel) {}
@@ -139,6 +141,33 @@ struct ContentView: View {
             )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var activityLog: some View {
+        DisclosureGroup(isExpanded: $isLogExpanded) {
+            let entries = viewModel.jobs.filter { $0.status != .queued && $0.status != .converting }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if entries.isEmpty {
+                        Text("Conversion results will appear here.")
+                    }
+                    ForEach(entries) { job in
+                        let status = job.status == .succeeded ? "CONVERTED" : job.status.label.uppercased()
+                        Text(verbatim: "[\(status)]  \(job.sourceURL.lastPathComponent)  \(job.sourceURL.deletingLastPathComponent().path)  \(job.message ?? "")")
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .frame(height: 200)
+        } label: {
+            Text("Activity log")
+                .font(.headline.monospaced())
+        }
     }
 
     private func statusPill(title: String, value: Int, style: PillStyle) -> some View {
