@@ -1,11 +1,11 @@
-// swift-tools-version: 6.3
+// swift-tools-version: 6.4
 
 import PackageDescription
 
 let package = Package(
     name: "Gif2mp4",
     platforms: [
-        .macOS(.v13),
+        .macOS(.v27),
     ],
     products: [
         .library(

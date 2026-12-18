@@ -1,10 +1,6 @@
 import Combine
 import Foundation
 
-#if canImport(AppKit)
-import AppKit
-#endif
-
 @MainActor
 public final class ConversionViewModel: ObservableObject {
     @Published public var jobs: [ConversionJob] = []
@@ -17,17 +13,25 @@ public final class ConversionViewModel: ObservableObject {
     @Published public var highQuality = false {
         didSet { preferencesStore.saveHighQuality(highQuality) }
     }
-    @Published public var isDropTargeted = false
 
     public let isHEVCAvailable: Bool
 
     private let scanner: GIFScanner
-    private let conversionService: GIFConversionService
     private let batchRunner: BatchConversionRunner
     private let preferencesStore: ConversionPreferencesStore
-    private var isProcessing = false
+    @Published public private(set) var isProcessing = false
+    @Published public private(set) var isScanning = false
+    @Published public var showConflict = false
+    @Published public private(set) var isCancelling = false
+    private let owner = UUID()
+    private let scheduler = ConversionScheduler.shared
+    private struct Drop {
+        let urls: [URL]
+        let settings: ConversionSettings
+        let scanned: CheckedContinuation<Void, Never>
+    }
+    private var drops: [Drop] = []
     private var processingTask: Task<Void, Never>?
-    private var cancelRequested = false
 
     public init(
         scanner: GIFScanner = GIFScanner(),
@@ -36,7 +40,6 @@ public final class ConversionViewModel: ObservableObject {
         defaults: UserDefaults = Gif2mp4AppSupport.sharedDefaults()
     ) {
         self.scanner = scanner
-        self.conversionService = conversionService
         self.batchRunner = BatchConversionRunner(
             scanner: scanner,
             conversionService: conversionService
@@ -90,7 +93,7 @@ public final class ConversionViewModel: ObservableObject {
     }
 
     public var canCancel: Bool {
-        isProcessing || queuedCount > 0
+        isProcessing && !isCancelling
     }
 
     public var hasSavedSpaceSummary: Bool {
@@ -105,36 +108,18 @@ public final class ConversionViewModel: ObservableObject {
         )?.displayString
     }
 
-    #if canImport(AppKit)
-    @discardableResult
-    public func handleDrop(providers: [NSItemProvider]) -> Bool {
-        Task {
-            let urls = await DroppedURLLoader.loadURLs(from: providers)
-            await enqueueDroppedURLs(urls, settings: selectedSettings)
-        }
-        return true
-    }
-    #endif
-
     public func enqueueDroppedURLs(_ urls: [URL], settings: ConversionSettings? = nil) async {
-        let gifURLs = scanner.scanDroppedURLs(urls)
-        guard !gifURLs.isEmpty else {
+        guard !isCancelling, !urls.isEmpty else { return }
+        guard scheduler.claimRoots(urls, owner: owner) else {
+            showConflict = true
             return
         }
-
-        if !isProcessing {
-            jobs.removeAll()
-            cancelRequested = false
+        await withCheckedContinuation { scanned in
+            drops.append(Drop(urls: urls, settings: settings ?? selectedSettings, scanned: scanned))
+            guard !isProcessing else { return }
+            isProcessing = true
+            processingTask = Task { await processQueue() }
         }
-
-        let batchSettings = settings ?? selectedSettings
-        let newJobs = gifURLs.map {
-            ConversionJob(sourceURL: $0, settings: batchSettings, status: .queued)
-        }
-
-        jobs.append(contentsOf: newJobs)
-        conversionService.prefetchInputFiles(at: gifURLs)
-        startProcessingIfNeeded()
     }
 
     private var selectedSettings: ConversionSettings {
@@ -145,71 +130,67 @@ public final class ConversionViewModel: ObservableObject {
         ).makeSettings(isHEVCAvailable: isHEVCAvailable)
     }
 
-    private func startProcessingIfNeeded() {
-        guard !isProcessing else {
-            return
-        }
-
-        isProcessing = true
-        processingTask = Task {
-            await processQueue()
-        }
-    }
-
     public func cancelActiveBatch() {
-        guard canCancel else {
-            return
-        }
-
-        cancelRequested = true
+        guard canCancel else { return }
+        isCancelling = true
         processingTask?.cancel()
+        scheduler.cancelWaiting(owner: owner)
+        for drop in drops { drop.scanned.resume() }
+        drops.removeAll()
         jobs.removeAll { $0.status == .queued }
     }
 
     private func processQueue() async {
-        while let job = nextQueuedJob() {
-            update(jobID: job.id, status: .converting, message: "Converting...")
-
-            do {
-                let outputURL = try await conversionService.convertGIF(at: job.sourceURL, settings: job.settings)
-                if cancelRequested {
-                    removeJob(jobID: job.id)
-                    jobs.removeAll { $0.status == .queued }
-                    break
-                }
-                let sourceFileSize = fileSize(at: job.sourceURL)
-                let outputFileSize = fileSize(at: outputURL)
-                let message = batchRunner.finalizeSuccessfulConversion(
-                    sourceURL: job.sourceURL,
-                    outputURL: outputURL,
-                    settings: job.settings
-                )
-                update(
-                    jobID: job.id,
-                    status: .succeeded,
-                    outputURL: outputURL,
-                    sourceFileSize: sourceFileSize,
-                    outputFileSize: outputFileSize,
-                    message: message
-                )
-            } catch let error as GIFConversionError where error == .notAnimated {
-                update(jobID: job.id, status: .skipped, message: error.localizedDescription)
-            } catch is CancellationError {
-                removeJob(jobID: job.id)
-                jobs.removeAll { $0.status == .queued }
-                break
-            } catch {
-                update(jobID: job.id, status: .failed, message: error.localizedDescription)
-            }
+        defer {
+            scheduler.release(owner: owner)
+            processingTask = nil
+            isScanning = false
+            isProcessing = false
+            isCancelling = false
         }
 
-        isProcessing = false
-        processingTask = nil
-        cancelRequested = false
-    }
-
-    private func nextQueuedJob() -> ConversionJob? {
-        jobs.first(where: { $0.status == .queued })
+        var started = false
+        while !Task.isCancelled {
+            if !drops.isEmpty {
+                isScanning = true
+                let drop = drops.removeFirst()
+                await scheduler.run(owner: owner) {
+                    let batch = await scanner.prepare(drop.urls, settings: drop.settings)
+                    guard !Task.isCancelled else { return }
+                    guard !batch.jobs.isEmpty, scheduler.reserve(batch.keys, owner: owner) else {
+                        scheduler.discardRoots(drop.urls, owner: owner)
+                        showConflict = !batch.jobs.isEmpty
+                        return
+                    }
+                    if started {
+                        jobs.append(contentsOf: batch.jobs)
+                    } else {
+                        jobs = batch.jobs
+                        started = true
+                    }
+                }
+                isScanning = false
+                drop.scanned.resume()
+            } else if started, let job = jobs.first(where: { $0.status == .queued }) {
+                await scheduler.run(owner: owner) {
+                    update(jobID: job.id, status: .converting, message: "Converting...")
+                    do {
+                        let result = try await batchRunner.convertItem(job)
+                        update(jobID: job.id, status: .succeeded, outputURL: result.outputURL,
+                               sourceFileSize: result.sourceFileSize, outputFileSize: result.outputFileSize,
+                               message: result.message)
+                    } catch is CancellationError {
+                        removeJob(jobID: job.id)
+                    } catch let error as GIFConversionError where error == .notAnimated {
+                        update(jobID: job.id, status: .skipped, message: error.localizedDescription)
+                    } catch {
+                        update(jobID: job.id, status: .failed, message: error.localizedDescription)
+                    }
+                }
+            } else {
+                break
+            }
+        }
     }
 
     private func update(
@@ -241,24 +222,5 @@ public final class ConversionViewModel: ObservableObject {
 
     private func removeJob(jobID: UUID) {
         jobs.removeAll { $0.id == jobID }
-    }
-
-    private func deleteOriginalIfNeeded(for job: ConversionJob, outputURL: URL) -> String {
-        guard !job.settings.keepOriginals else {
-            return "Saved \(outputURL.lastPathComponent)"
-        }
-
-        do {
-            if FileManager.default.fileExists(atPath: job.sourceURL.path) {
-                try FileManager.default.removeItem(at: job.sourceURL)
-            }
-            return "Saved \(outputURL.lastPathComponent) and deleted the original GIF"
-        } catch {
-            return "Saved \(outputURL.lastPathComponent), but could not delete original GIF: \(error.localizedDescription)"
-        }
-    }
-
-    private func fileSize(at url: URL) -> Int64? {
-        FileSizeUtilities.fileSize(at: url)
     }
 }

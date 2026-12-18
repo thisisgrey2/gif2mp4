@@ -184,12 +184,10 @@ import UniformTypeIdentifiers
         for: sourceURL
     )
 
-    if #available(macOS 26.0, *) {
-        var values = URLResourceValues()
-        values.tagNames = ["Gif2mp4 Test"]
-        values.labelNumber = 6
-        try sourceURL.setResourceValues(values)
-    }
+    var values = URLResourceValues()
+    values.tagNames = ["Gif2mp4 Test"]
+    values.labelNumber = 6
+    try sourceURL.setResourceValues(values)
 
     let preserver = FileMetadataPreserver()
     preserver.preserveMetadata(from: sourceURL, to: destinationURL)
@@ -204,7 +202,7 @@ import UniformTypeIdentifiers
     if let sourceLabelNumber = sourceValues.labelNumber {
         #expect(destinationValues.labelNumber == sourceLabelNumber)
     }
-    if #available(macOS 26.0, *), let sourceTags = sourceValues.tagNames, !sourceTags.isEmpty {
+    if let sourceTags = sourceValues.tagNames, !sourceTags.isEmpty {
         #expect(destinationValues.tagNames == sourceTags)
     }
 }
@@ -264,6 +262,44 @@ import UniformTypeIdentifiers
     #expect(FileManager.default.fileExists(atPath: outputURL.path))
     let codec = try await codecType(for: outputURL)
     #expect(codec == kCMVideoCodecType_H264)
+}
+
+@Test func cancellingConversionRemovesOutputFile() async throws {
+    let tempDirectory = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+    let gifURL = tempDirectory.appendingPathComponent("cancelled.gif")
+    try writeAnimatedGIF(to: gifURL)
+
+    let service = GIFConversionService()
+    let task = Task {
+        try await service.convertGIF(at: gifURL, codec: .h264)
+    }
+    task.cancel()
+
+    do {
+        _ = try await task.value
+        Issue.record("Expected the cancelled conversion to throw CancellationError.")
+    } catch is CancellationError {
+        // Expected: the detached worker receives cancellation from its caller.
+    }
+
+    #expect(!FileManager.default.fileExists(atPath: tempDirectory.appendingPathComponent("cancelled.mp4").path))
+    let directoryContents = try FileManager.default.contentsOfDirectory(atPath: tempDirectory.path)
+    #expect(!directoryContents.contains { $0.contains(".gif2mp4-") })
+}
+
+@Test func convertedVideoPreservesGIFFrameTiming() async throws {
+    let tempDirectory = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+    let gifURL = tempDirectory.appendingPathComponent("timing.gif")
+    try writeAnimatedGIF(to: gifURL, frameDelays: [0.05, 0.12])
+
+    let outputURL = try await GIFConversionService().convertGIF(at: gifURL, codec: .h264)
+    let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+
+    #expect(abs(duration - 0.17) < 0.02)
 }
 
 @Test func singleFrameGIFIsSkippedInsteadOfConverted() async throws {
@@ -549,7 +585,8 @@ private func writeAnimatedGIF(
     colors: [CGColor] = [
         CGColor(red: 1, green: 0, blue: 0, alpha: 1),
         CGColor(red: 0, green: 0.35, blue: 1, alpha: 1),
-    ]
+    ],
+    frameDelays: [Double]? = nil
 ) throws {
     guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, colors.count, nil) else {
         throw GIFConversionError.invalidGIF
@@ -562,13 +599,18 @@ private func writeAnimatedGIF(
     ]
     CGImageDestinationSetProperties(destination, gifProperties as CFDictionary)
 
-    let frameProperties: [CFString: Any] = [
-        kCGImagePropertyGIFDictionary: [
-            kCGImagePropertyGIFDelayTime: 0.1,
-        ],
-    ]
+    if let frameDelays {
+        guard frameDelays.count == colors.count else {
+            throw GIFConversionError.invalidGIF
+        }
+    }
 
-    for color in colors {
+    for (index, color) in colors.enumerated() {
+        let frameProperties: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [
+                kCGImagePropertyGIFDelayTime: frameDelays?[index] ?? 0.1,
+            ],
+        ]
         CGImageDestinationAddImage(destination, try solidImage(color: color), frameProperties as CFDictionary)
     }
 
@@ -737,7 +779,7 @@ private func extendedAttribute(named name: String, for url: URL) throws -> Data 
 @MainActor
 private func waitUntilFinished(_ viewModel: ConversionViewModel) async throws {
     let deadline = Date().addingTimeInterval(5)
-    while viewModel.queuedCount > 0 || viewModel.convertingCount > 0 {
+    while viewModel.isProcessing {
         if Date() > deadline {
             throw GIFConversionError.appendFailed
         }
@@ -827,4 +869,117 @@ private final class DownloadRequestRecorder: @unchecked Sendable {
         defer { lock.unlock() }
         requestedURLs.append(url)
     }
+}
+
+@MainActor
+@Test func schedulerRotatesAcrossWindowsAndRemovesCancelledWaiters() async throws {
+    let scheduler = ConversionScheduler(limit: 3)
+    let owners = (0..<6).map { _ in UUID() }
+    var order: [Int] = []
+    var gates: [Int: CheckedContinuation<Void, Never>] = [:]
+    var tasks: [Task<Void, Never>] = []
+    for index in owners.indices {
+        tasks.append(Task {
+            await scheduler.run(owner: owners[index]) {
+                order.append(index)
+                if index < 3 {
+                    await withCheckedContinuation { gates[index] = $0 }
+                }
+            }
+            if index == 0 {
+                await scheduler.run(owner: owners[index]) { order.append(6) }
+            }
+        })
+        while order.count + scheduler.waitingCount < index + 1 { await Task.yield() }
+    }
+    #expect(scheduler.activeCount == 3)
+    #expect(order == [0, 1, 2])
+    tasks[4].cancel()
+    scheduler.cancelWaiting(owner: owners[4])
+    #expect(scheduler.waitingCount == 2)
+    gates[0]?.resume()
+    await tasks[0].value
+    #expect(order == [0, 1, 2, 3, 5, 6])
+    gates[1]?.resume()
+    gates[2]?.resume()
+    for task in tasks { await task.value }
+    #expect(scheduler.activeCount == 0)
+}
+
+@MainActor
+@Test func overlappingFoldersAndCancellationAreIsolated() async throws {
+    let directory = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let nested = directory.appendingPathComponent("nested")
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    let input = nested.appendingPathComponent("held.gif")
+    try writeAnimatedGIF(to: input)
+    let downloader = UbiquitousItemDownloader(
+        resourceValuesProvider: { _ in FakeUbiquitousSnapshot.downloading.makeValues() },
+        fileReadinessChecker: { _ in false }
+    )
+    let held = ConversionViewModel(conversionService: GIFConversionService(framesPerSecond: 30, itemDownloader: downloader))
+    defer { held.cancelActiveBatch() }
+    await held.enqueueDroppedURLs([nested])
+    try await waitUntilConverting(held)
+
+    let other = ConversionViewModel()
+    #expect(!other.isProcessing && other.jobs.isEmpty)
+    let settings = ConversionSettings(codec: .h264, keepOriginals: true)
+    let valid = directory.appendingPathComponent("other.gif")
+    let invalid = directory.appendingPathComponent("broken.gif")
+    try writeAnimatedGIF(to: valid)
+    try Data("invalid".utf8).write(to: invalid)
+    await other.enqueueDroppedURLs([directory], settings: settings)
+    #expect(other.showConflict && other.jobs.isEmpty)
+    await other.enqueueDroppedURLs([invalid, valid], settings: settings)
+    try await waitUntilFinished(other)
+    #expect(other.failedCount == 1 && other.succeededCount == 1)
+    #expect(held.convertingCount == 1)
+    held.cancelActiveBatch()
+    try await waitUntilFinished(held)
+    #expect(held.jobs.isEmpty && other.succeededCount == 1)
+    await other.enqueueDroppedURLs([input], settings: settings)
+    try await waitUntilFinished(other)
+    #expect(other.succeededCount == 1)
+    #expect(other.jobs.first?.sourceURL.lastPathComponent == "held.gif")
+}
+
+@MainActor
+@Test func parallelWindowsPreserveCollidingOutputNames() async throws {
+    let directory = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let original = directory.appendingPathComponent("clip.mp4")
+    let first = directory.appendingPathComponent("clip.gif")
+    let second = directory.appendingPathComponent("clip 2.gif")
+    try Data("existing".utf8).write(to: original)
+    try writeAnimatedGIF(to: first, colors: (0..<20).map { CGColor(gray: CGFloat($0) / 20, alpha: 1) })
+    try writeAnimatedGIF(to: second)
+    let a = ConversionViewModel()
+    let b = ConversionViewModel()
+    async let firstDrop: Void = a.enqueueDroppedURLs([first], settings: ConversionSettings(codec: .h264, keepOriginals: true))
+    async let secondDrop: Void = b.enqueueDroppedURLs([second], settings: ConversionSettings(codec: .h264))
+    _ = await (firstDrop, secondDrop)
+    try await waitUntilFinished(a)
+    try await waitUntilFinished(b)
+    #expect(a.succeededCount == 1 && b.succeededCount == 1)
+    #expect(a.jobs.first?.outputURL != b.jobs.first?.outputURL)
+    #expect(try Data(contentsOf: original) == Data("existing".utf8))
+    #expect(FileManager.default.fileExists(atPath: first.path))
+    #expect(!FileManager.default.fileExists(atPath: second.path))
+}
+
+@MainActor
+@Test func pendingFolderClaimsCoverDescendantsAndReleaseOnCancellation() {
+    let scheduler = ConversionScheduler(limit: 1)
+    let first = UUID()
+    let second = UUID()
+    let root = URL(fileURLWithPath: "/tmp/gifs")
+    let item = root.appendingPathComponent("nested/a.gif")
+    #expect(scheduler.claimRoots([root], owner: first))
+    #expect(!scheduler.claimRoots([item], owner: second))
+    #expect(scheduler.claimRoots([URL(fileURLWithPath: "/tmp/gifs2")], owner: second))
+    scheduler.release(owner: first)
+    #expect(scheduler.claimRoots([item], owner: second))
+    #expect(!scheduler.claimRoots([root], owner: first))
 }

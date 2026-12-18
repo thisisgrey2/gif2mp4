@@ -2,16 +2,15 @@ import SwiftUI
 
 @main
 struct Gif2mp4App: App {
-    private let windowWidth: CGFloat = 580
+    @StateObject private var launchCoordinator = AppLaunchCoordinator()
 
     var body: some Scene {
-        WindowGroup("Gif2mp4") {
-            ContentView()
-                .frame(width: windowWidth)
-                .fixedSize(horizontal: false, vertical: true)
-                .background(WindowConfigurator(width: windowWidth))
+        WindowGroup("Gif2mp4", id: "conversion") {
+            ContentView(launchCoordinator: launchCoordinator)
+                .fontDesign(.monospaced)
+                .frame(width: 512, height: 540)
         }
+        .defaultSize(width: 512, height: 540)
         .windowResizability(.contentSize)
-        .defaultSize(width: windowWidth, height: 420)
     }
 }

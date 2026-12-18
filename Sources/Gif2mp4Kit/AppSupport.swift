@@ -14,7 +14,11 @@ public enum Gif2mp4AppSupport {
     public static let wrapperInstallURL = URL(fileURLWithPath: "/usr/local/bin/\(commandName)")
 
     public static func sharedDefaults() -> UserDefaults {
-        UserDefaults(suiteName: bundleIdentifier) ?? .standard
+        if Bundle.main.bundleIdentifier == bundleIdentifier {
+            return .standard
+        }
+
+        return UserDefaults(suiteName: bundleIdentifier) ?? .standard
     }
 
     public static func applicationSupportDirectoryURL(

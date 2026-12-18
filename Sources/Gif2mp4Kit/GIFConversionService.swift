@@ -1,4 +1,4 @@
-@preconcurrency import AVFoundation
+import AVFoundation
 import CoreImage
 import CoreGraphics
 import Foundation
@@ -29,11 +29,16 @@ public struct GIFConversionService: Sendable {
     }
 
     public func convertGIF(at sourceURL: URL, settings: ConversionSettings) async throws -> URL {
-        try await Task.detached(priority: .userInitiated) {
+        let conversionTask = Task.detached(priority: .userInitiated) {
             let preparedURL = try await itemDownloader.prepareFile(at: sourceURL)
-            return try convertSync(sourceURL: preparedURL, settings: settings)
+            return try await convert(sourceURL: preparedURL, settings: settings)
         }
-        .value
+
+        return try await withTaskCancellationHandler {
+            try await conversionTask.value
+        } onCancel: {
+            conversionTask.cancel()
+        }
     }
 
     public func convertGIF(at sourceURL: URL, codec: VideoCodec) async throws -> URL {
@@ -70,7 +75,7 @@ public struct GIFConversionService: Sendable {
         var candidate = directory.appendingPathComponent(baseName).appendingPathExtension("mp4")
         var suffix = 2
 
-        while FileManager.default.fileExists(atPath: candidate.path) {
+        while FileManager.default.fileExists(atPath: candidate.path) || (try? FileManager.default.destinationOfSymbolicLink(atPath: candidate.path)) != nil {
             candidate = directory
                 .appendingPathComponent("\(baseName) \(suffix)")
                 .appendingPathExtension("mp4")
@@ -80,7 +85,9 @@ public struct GIFConversionService: Sendable {
         return candidate
     }
 
-    private func convertSync(sourceURL: URL, settings: ConversionSettings) throws -> URL {
+    private func convert(sourceURL: URL, settings: ConversionSettings) async throws -> URL {
+        try Task.checkCancellation()
+
         guard settings.codec.isAvailable || settings.codec == .h264 else {
             throw GIFConversionError.hevcUnavailable
         }
@@ -99,10 +106,11 @@ public struct GIFConversionService: Sendable {
 
         let originalSize = try gifCanvasSize(from: imageSource)
         let outputSize = CGSize(width: evenDimension(for: originalSize.width), height: evenDimension(for: originalSize.height))
-        let outputURL = uniqueOutputURL(for: sourceURL)
+        let temporaryOutputURL = temporaryOutputURL(for: sourceURL)
+        var outputURL: URL?
         let renderContext = CIContext(options: [.cacheIntermediates: false])
 
-        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        let writer = try AVAssetWriter(outputURL: temporaryOutputURL, fileType: .mp4)
         let outputSettings: [String: Any] = [
             AVVideoCodecKey: settings.codec.avVideoCodecType,
             AVVideoWidthKey: Int(outputSize.width),
@@ -120,43 +128,45 @@ public struct GIFConversionService: Sendable {
         ]
 
         let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: outputSettings)
-        writerInput.expectsMediaDataInRealTime = false
 
-        let attributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
-            kCVPixelBufferWidthKey as String: Int(outputSize.width),
-            kCVPixelBufferHeightKey as String: Int(outputSize.height),
-        ]
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: writerInput, sourcePixelBufferAttributes: attributes)
+        let attributes = CVPixelBufferCreationAttributes(
+            pixelFormatType: CVPixelFormatType(
+                rawValue: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            ),
+            size: CVImageSize(outputSize, rounded: .up)
+        )
+        let receiver = writer.inputPixelBufferReceiver(
+            for: writerInput,
+            pixelBufferAttributes: attributes
+        )
 
-        guard writer.canAdd(writerInput) else {
-            throw GIFConversionError.cannotCreateWriterInput
-        }
-        writer.add(writerInput)
-
-        guard writer.startWriting() else {
-            throw writer.error ?? GIFConversionError.cannotCreateWriter
-        }
+        try writer.start()
         writer.startSession(atSourceTime: .zero)
 
         do {
-            try writeFrames(
+            let endTime = try await writeFrames(
                 from: imageSource,
                 frameCount: frameCount,
                 originalSize: originalSize,
                 outputSize: outputSize,
                 renderContext: renderContext,
-                writerInput: writerInput,
-                adaptor: adaptor
+                receiver: receiver
             )
 
-            writerInput.markAsFinished()
-            try finishWriting(writer: writer)
-            metadataPreserver.preserveMetadata(from: sourceURL, to: outputURL)
-            return outputURL
+            writer.endSession(atSourceTime: endTime)
+            receiver.finish()
+            try await finishWriting(writer: writer)
+            try Task.checkCancellation()
+            metadataPreserver.preserveMetadata(from: sourceURL, to: temporaryOutputURL)
+            outputURL = try moveOutputFile(from: temporaryOutputURL, for: sourceURL)
+            try Task.checkCancellation()
+            return outputURL!
         } catch {
             writer.cancelWriting()
-            try? FileManager.default.removeItem(at: outputURL)
+            try? FileManager.default.removeItem(at: temporaryOutputURL)
+            if let outputURL {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
             throw error
         }
     }
@@ -167,11 +177,9 @@ public struct GIFConversionService: Sendable {
         originalSize: CGSize,
         outputSize: CGSize,
         renderContext: CIContext,
-        writerInput: AVAssetWriterInput,
-        adaptor: AVAssetWriterInputPixelBufferAdaptor
-    ) throws {
-        let frameDuration = CMTime(value: 1, timescale: framesPerSecond)
-        var frameNumber: Int64 = 0
+        receiver: AVAssetWriterInput.PixelBufferReceiver
+    ) async throws -> CMTime {
+        var presentationTime = CMTime.zero
 
         for index in 0..<frameCount {
             try Task.checkCancellation()
@@ -179,25 +187,47 @@ public struct GIFConversionService: Sendable {
                 throw GIFConversionError.invalidGIF
             }
 
-            let repeats = max(1, Int((frameDelay(for: index, in: imageSource) * Double(framesPerSecond)).rounded()))
-            for _ in 0..<repeats {
-                try waitUntilReady(for: writerInput)
-                guard let pixelBuffer = makePixelBuffer(
-                    from: image,
-                    originalSize: originalSize,
-                    outputSize: outputSize,
-                    pool: adaptor.pixelBufferPool,
-                    renderContext: renderContext
-                ) else {
-                    throw GIFConversionError.cannotCreatePixelBuffer
-                }
-
-                let presentationTime = CMTimeMultiply(frameDuration, multiplier: Int32(frameNumber))
-                guard adaptor.append(pixelBuffer, withPresentationTime: presentationTime) else {
-                    throw GIFConversionError.appendFailed
-                }
-                frameNumber += 1
+            guard let pixelBuffer = makePixelBuffer(
+                from: image,
+                originalSize: originalSize,
+                outputSize: outputSize,
+                pool: receiver.pixelBufferPool,
+                renderContext: renderContext
+            ) else {
+                throw GIFConversionError.cannotCreatePixelBuffer
             }
+
+            try await receiver.append(
+                CVReadOnlyPixelBuffer(pixelBuffer),
+                with: presentationTime
+            )
+            presentationTime = CMTimeAdd(
+                presentationTime,
+                CMTime(seconds: frameDelay(for: index, in: imageSource), preferredTimescale: 1_000)
+            )
+        }
+
+        return presentationTime
+    }
+
+    private func temporaryOutputURL(for sourceURL: URL) -> URL {
+        let directory = sourceURL.deletingLastPathComponent()
+        let baseName = sourceURL.deletingPathExtension().lastPathComponent
+        return directory
+            .appendingPathComponent(".\(baseName).gif2mp4-\(UUID().uuidString)")
+            .appendingPathExtension("mp4")
+    }
+
+    private func moveOutputFile(from temporaryURL: URL, for sourceURL: URL) throws -> URL {
+        while true {
+            let destinationURL = uniqueOutputURL(for: sourceURL)
+            try Task.checkCancellation()
+            // Claim the final name atomically, even if two different GIFs need the same suffix.
+            if renamex_np(temporaryURL.path, destinationURL.path, UInt32(RENAME_EXCL)) == 0 {
+                return destinationURL
+            }
+            let error = errno
+            guard error == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
         }
     }
 
@@ -205,27 +235,12 @@ public struct GIFConversionService: Sendable {
         from image: CGImage,
         originalSize: CGSize,
         outputSize: CGSize,
-        pool: CVPixelBufferPool?,
+        pool: CVMutablePixelBuffer.Pool?,
         renderContext: CIContext
-    ) -> CVPixelBuffer? {
-        guard let pool else {
+    ) -> CVMutablePixelBuffer? {
+        guard let pixelBuffer = try? pool?.makeMutablePixelBuffer() else {
             return nil
         }
-
-        var pixelBuffer: CVPixelBuffer?
-        let status = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
-        guard status == kCVReturnSuccess, let pixelBuffer else {
-            return nil
-        }
-
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        CVBufferSetAttachment(pixelBuffer, kCVImageBufferCGColorSpaceKey, colorSpace, .shouldPropagate)
-        if let iccProfile = colorSpace.copyICCData() {
-            CVBufferSetAttachment(pixelBuffer, kCVImageBufferICCProfileKey, iccProfile, .shouldPropagate)
-        }
-        CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
-        CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
 
         let background = CIImage(color: .black)
             .cropped(to: CGRect(origin: .zero, size: outputSize))
@@ -233,21 +248,24 @@ public struct GIFConversionService: Sendable {
             .transformed(by: CGAffineTransform(translationX: 0, y: outputSize.height - originalSize.height))
         let composedImage = frameImage.composited(over: background)
 
-        renderContext.render(
-            composedImage,
-            to: pixelBuffer,
-            bounds: CGRect(origin: .zero, size: outputSize),
-            colorSpace: colorSpace
-        )
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        pixelBuffer.withUnsafeBuffer { buffer in
+            CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, colorSpace, .shouldPropagate)
+            if let iccProfile = colorSpace.copyICCData() {
+                CVBufferSetAttachment(buffer, kCVImageBufferICCProfileKey, iccProfile, .shouldPropagate)
+            }
+            CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+            renderContext.render(
+                composedImage,
+                to: buffer,
+                bounds: CGRect(origin: .zero, size: outputSize),
+                colorSpace: colorSpace
+            )
+        }
 
         return pixelBuffer
-    }
-
-    private func waitUntilReady(for writerInput: AVAssetWriterInput) throws {
-        while !writerInput.isReadyForMoreMediaData {
-            try Task.checkCancellation()
-            Thread.sleep(forTimeInterval: 0.002)
-        }
     }
 
     private func gifCanvasSize(from imageSource: CGImageSource) throws -> CGSize {
@@ -305,18 +323,15 @@ public struct GIFConversionService: Sendable {
         }
     }
 
-    private func finishWriting(writer: AVAssetWriter) throws {
-        let semaphore = DispatchSemaphore(value: 0)
-        var finishError: Error?
-
-        writer.finishWriting {
-            finishError = writer.error
-            semaphore.signal()
+    private func finishWriting(writer: AVAssetWriter) async throws {
+        await withCheckedContinuation { continuation in
+            writer.finishWriting {
+                continuation.resume()
+            }
         }
 
-        semaphore.wait()
-        if let finishError {
-            throw finishError
+        if writer.status == .failed {
+            throw writer.error ?? GIFConversionError.cannotCreateWriter
         }
     }
 }

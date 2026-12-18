@@ -121,24 +121,7 @@ public struct BatchConversionRunner: Sendable {
             let result: BatchConversionItemResult
 
             do {
-                let outputURL = try await conversionService.convertGIF(at: sourceURL, settings: settings)
-                let sourceFileSize = FileSizeUtilities.fileSize(at: sourceURL)
-                let outputFileSize = FileSizeUtilities.fileSize(at: outputURL)
-                let message = finalizeSuccessfulConversion(
-                    sourceURL: sourceURL,
-                    outputURL: outputURL,
-                    settings: settings
-                )
-                result = BatchConversionItemResult(
-                    sourceURL: sourceURL,
-                    outputURL: outputURL,
-                    settings: settings,
-                    sourceFileSize: sourceFileSize,
-                    outputFileSize: outputFileSize,
-                    message: message,
-                    errorDescription: nil,
-                    outcome: .converted
-                )
+                result = try await convertItem(ConversionJob(sourceURL: sourceURL, settings: settings, status: .converting))
             } catch let error as GIFConversionError where error == .notAnimated {
                 result = BatchConversionItemResult(
                     sourceURL: sourceURL,
@@ -172,6 +155,34 @@ public struct BatchConversionRunner: Sendable {
         }
 
         return BatchConversionSummaryResult(scannedURLs: gifURLs, results: results)
+    }
+
+    @concurrent
+    func convertItem(_ job: ConversionJob) async throws -> BatchConversionItemResult {
+        let sourceURL = job.sourceURL
+        let settings = job.settings
+        let outputURL = try await conversionService.convertGIF(at: sourceURL, settings: settings)
+        let sourceFileSize = FileSizeUtilities.fileSize(at: sourceURL)
+        let outputFileSize = FileSizeUtilities.fileSize(at: outputURL)
+        if Task.isCancelled {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw CancellationError()
+        }
+        let message = finalizeSuccessfulConversion(
+            sourceURL: sourceURL,
+            outputURL: outputURL,
+            settings: settings
+        )
+        return BatchConversionItemResult(
+            sourceURL: sourceURL,
+            outputURL: outputURL,
+            settings: settings,
+            sourceFileSize: sourceFileSize,
+            outputFileSize: outputFileSize,
+            message: message,
+            errorDescription: nil,
+            outcome: .converted
+        )
     }
 
     public func finalizeSuccessfulConversion(

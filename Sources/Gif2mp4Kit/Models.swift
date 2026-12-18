@@ -1,9 +1,7 @@
 import AVFoundation
 import Foundation
 import SwiftUI
-#if canImport(VideoToolbox)
 import VideoToolbox
-#endif
 
 public enum VideoCodec: String, CaseIterable, Codable, Sendable {
     case h264
@@ -32,7 +30,6 @@ public enum VideoCodec: String, CaseIterable, Codable, Sendable {
         case .h264:
             return true
         case .hevc:
-            #if canImport(VideoToolbox)
             var encoders: CFArray?
             let status = VTCopyVideoEncoderList(nil, &encoders)
             guard status == noErr, let list = encoders as? [[CFString: Any]] else {
@@ -45,9 +42,6 @@ public enum VideoCodec: String, CaseIterable, Codable, Sendable {
                 }
                 return codecType.uint32Value == kCMVideoCodecType_HEVC
             }
-            #else
-            return false
-            #endif
         }
     }
 }
