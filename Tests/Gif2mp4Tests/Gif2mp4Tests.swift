@@ -46,6 +46,32 @@ import UniformTypeIdentifiers
     #expect(outputURL.lastPathComponent == "sample 3.mp4")
 }
 
+@Test func reservedMoveProtectsExistingFilesAndCleansUpOnFailure() throws {
+    let directory = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let temporary = directory.appendingPathComponent(".temporary.mp4")
+    let destination = directory.appendingPathComponent("video.mp4")
+    let service = GIFConversionService()
+
+    #expect(throws: POSIXError(.ENOENT)) {
+        try service.moveUsingReservation(from: temporary, to: destination)
+    }
+    #expect(!FileManager.default.fileExists(atPath: destination.path))
+
+    let original = Data("first".utf8)
+    try original.write(to: temporary)
+    try service.moveUsingReservation(from: temporary, to: destination)
+    #expect(!FileManager.default.fileExists(atPath: temporary.path))
+
+    let second = Data("second".utf8)
+    try second.write(to: temporary)
+    #expect(throws: POSIXError(.EEXIST)) {
+        try service.moveUsingReservation(from: temporary, to: destination)
+    }
+    #expect(try Data(contentsOf: destination) == original)
+    #expect(try Data(contentsOf: temporary) == second)
+}
+
 @Test func wrapperScriptUsesLatestSavedAppPath() throws {
     let tempDirectory = try makeTempDirectory()
     defer { try? FileManager.default.removeItem(at: tempDirectory) }

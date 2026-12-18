@@ -227,7 +227,31 @@ public struct GIFConversionService: Sendable {
                 return destinationURL
             }
             let error = errno
+            if error == ENOTSUP || error == EOPNOTSUPP {
+                do {
+                    try moveUsingReservation(from: temporaryURL, to: destinationURL)
+                    return destinationURL
+                } catch let failure as POSIXError where failure.code == .EEXIST {
+                    continue
+                }
+            }
             guard error == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+        }
+    }
+
+    // ExFAT lacks RENAME_EXCL. Reserve the name before replacing our empty file
+    // so simultaneous conversions cannot overwrite one another.
+    func moveUsingReservation(from temporaryURL: URL, to destinationURL: URL) throws {
+        let descriptor = open(destinationURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { close(descriptor) }
+
+        guard rename(temporaryURL.path, destinationURL.path) == 0 else {
+            let error = errno
+            unlink(destinationURL.path)
+            throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
         }
     }
 
